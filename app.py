@@ -1,30 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-============================================================================
-Standalone FamPay UPI Payment & Gmail IMAP Verification API (Python 3.8+)
-============================================================================
-Buyer ID     : rby_c7db8788bdb52737
-Merchant     : S vip hub
-Issued By    : theezeroxog@gmail.com
-Generated At : 2026-11-23T08:51:05Z
+Hardened Standalone FamPay UPI Payment & Gmail IMAP Verification API (Python 3.8+)
+Zero external dependencies (pure Python standard library).
 
-Zero External Dependencies Required (uses Python standard library `imaplib`,
-`email`, `http.server`, `json`, `hmac`, `hashlib`, `urllib`).
-
-Run Server:
-    python3 fampay_api.py
-
-Endpoints:
-    1. Create Order : POST/GET http://localhost:8080/v1/create?amount=100
-    2. Check Status : GET      http://localhost:8080/v1/check?order_id=ord_...
-    3. Verify Now   : POST     http://localhost:8080/v1/verify
-    4. Health Check : GET      http://localhost:8080/health
-============================================================================
+Bot API contract is 100% preserved:
+    1. Create Order : POST/GET /v1/create?amount=100
+    2. Check Status : GET      /v1/check?order_id=ord_...
+    3. Verify Now   : POST     /v1/verify
+    4. Health Check : GET      /health
 """
 
 import os
 import re
+import sys
+import math
 import json
 import time
 import hmac
@@ -34,67 +24,255 @@ import imaplib
 import email
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
-from urllib.parse import urlencode, quote, urlparse, parse_qs
+from datetime import datetime, timezone, timedelta
+from urllib.parse import quote, urlparse, parse_qs
 from urllib.request import Request, urlopen
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # ============================================================================
-# 1. STANDALONE BUYER FAMPAY CONFIGURATION
+# 1. CONFIGURATION (Set secrets in Vercel / host Environment Variables!)
 # ============================================================================
 _DEFAULT_DIR = os.path.dirname(os.path.abspath(__file__))
 _STORAGE_DIR = _DEFAULT_DIR if os.access(_DEFAULT_DIR, os.W_OK) else "/tmp"
 
+_IMAP_MONTHS = (
+    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+def _clamp_int(val, default, low, high):
+    try:
+        parsed = int(val)
+    except Exception:
+        return default
+    return max(low, min(high, parsed))
+
+
 CONFIG = {
-    "fampay_upi": os.environ.get("FAMPAY_UPI_ID", "soulxansh@fam"),
-    "gmail_email": os.environ.get("GMAIL_EMAIL", "theezeroxog@gmail.com"),
-    "gmail_app_password": re.sub(r"\s+", "", os.environ.get("GMAIL_APP_PASSWORD", "pdkovvggwjlbnfkv")),
-    "merchant_name": os.environ.get("MERCHANT_NAME", "S vip hub"),
-    "api_brand": os.environ.get("API_BRAND", "theezeroxog@gmail.com"),
-    "api_key": os.environ.get("FAMPAY_API_KEY", "fp_live_60233c1df88097252aae3709cd17351d"),
-    "webhook_url": os.environ.get("WEBHOOK_URL", ""),
-    "webhook_secret": os.environ.get("WEBHOOK_SECRET", "whsec_c2bbe04124c1d10eafaea9dcdbe66424"),
-    "expiry_minutes": int(os.environ.get("EXPIRY_MINUTES", "15")),
-    "port": int(os.environ.get("PORT", "8080")),
+    "fampay_upi": os.environ.get("FAMPAY_UPI_ID", "").strip(),
+    "gmail_email": os.environ.get("GMAIL_EMAIL", "").strip().lower(),
+    "gmail_app_password": re.sub(r"\s+", "", os.environ.get("GMAIL_APP_PASSWORD", "")),
+    "merchant_name": os.environ.get("MERCHANT_NAME", "Merchant").strip(),
+    "api_brand": os.environ.get("API_BRAND", "").strip(),
+    "api_key": os.environ.get("FAMPAY_API_KEY", "").strip(),
+    "webhook_url": os.environ.get("WEBHOOK_URL", "").strip(),
+    "webhook_secret": os.environ.get("WEBHOOK_SECRET", "").strip(),
+    "expiry_minutes": _clamp_int(os.environ.get("EXPIRY_MINUTES", "15"), 15, 1, 1440),
+    "clock_skew_seconds": _clamp_int(os.environ.get("CLOCK_SKEW_SECONDS", "5"), 5, 0, 30),
+    "allowed_senders": [
+        s.strip().lower()
+        for s in os.environ.get("ALLOWED_SENDERS", "").split(",")
+        if s.strip()
+    ],
+    "redis_url": (
+        os.environ.get("UPSTASH_REDIS_REST_URL")
+        or os.environ.get("KV_REST_API_URL")
+        or ""
+    ).strip().rstrip("/"),
+    "redis_token": (
+        os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+        or os.environ.get("KV_REST_API_TOKEN")
+        or ""
+    ).strip(),
+    "gmail_claim_label": os.environ.get("GMAIL_CLAIM_LABEL", "FamPayClaimed").strip() or "FamPayClaimed",
+    "port": _clamp_int(os.environ.get("PORT", "8080"), 8080, 1, 65535),
     "storage_file": os.path.join(_STORAGE_DIR, ".fampay_orders.json"),
 }
 
-FAMPAY_SENDER_HINTS = [
+FAMPAY_SENDER_OR_SUBJECT_HINTS = (
     "fampay", "famapp", "fam pay", "fam app", "yesfam", "yes bank",
-    "idfc", "upi", "received", "credited", "payment", "credit alert",
-    "ord_", "money received", "paid to you",
-]
+    "idfc", "hdfc", "icici", "sbi", "axis", "kotak", "upi",
+    "credit alert", "money received", "payment received", "paid to you",
+)
+
+CREDIT_INDICATORS = (
+    "received", "credited", "paid to you", "money received",
+    "payment received", "credit alert", "sent you",
+)
+
+DEBIT_OR_REJECT_PATTERNS = (
+    r"\bdebited\b",
+    r"\byou\s+paid\b",
+    r"\byou\s+sent\b",
+    r"\bmoney\s+sent\b",
+    r"\bpayment\s+sent\b",
+    r"\btransferred\s+to\b",
+    r"\bpaid\s+to\s+(?!you\b)",
+    r"\bpayment\s+failed\b",
+    r"\btransaction\s+failed\b",
+    r"\bdeclined\b",
+    r"\bunsuccessful\b",
+    r"\breversed\b",
+    r"\brefund\s+initiated\b",
+    r"\botp\b",
+    r"\bverification\s+code\b",
+    r"\bcashback\b",
+    r"\bwin\s+up\s*to\b",
+)
+
+MAX_BODY_BYTES = 65536
+CLAIM_TTL_SECONDS = 30 * 24 * 3600
+ORDER_TTL_SECONDS = 7 * 24 * 3600
 
 
 # ============================================================================
-# 2. ORDER STORAGE & UPI QR BUILDER
+# 2. REDIS / VERCEL KV REST CLIENT (Optional, Zero-Dependency Atomic Locks)
 # ============================================================================
-def load_orders():
+def redis_enabled():
+    return bool(CONFIG["redis_url"] and CONFIG["redis_token"])
+
+
+def redis_cmd(*args):
+    """Execute a single Redis command via Upstash/Vercel KV REST API."""
+    if not redis_enabled():
+        return None
+    try:
+        payload = json.dumps(list(args)).encode("utf-8")
+        req = Request(
+            CONFIG["redis_url"],
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {CONFIG['redis_token']}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if "error" in data:
+                return None
+            return data.get("result")
+    except Exception:
+        return None
+
+
+def kv_get_json(key):
+    raw = redis_cmd("GET", key)
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def kv_set_json(key, value, ttl_seconds=ORDER_TTL_SECONDS):
+    raw = json.dumps(value, ensure_ascii=False)
+    if ttl_seconds:
+        return redis_cmd("SET", key, raw, "EX", int(ttl_seconds)) == "OK"
+    return redis_cmd("SET", key, raw) == "OK"
+
+
+def kv_set_nx(key, value, ttl_seconds=CLAIM_TTL_SECONDS):
+    """Atomic claim lock: returns True if claimed, False if already taken, None if Redis unavailable."""
+    res = redis_cmd("SET", key, str(value), "NX", "EX", int(ttl_seconds))
+    if res is None:
+        return None
+    return res == "OK"
+
+
+def kv_exists(key):
+    res = redis_cmd("EXISTS", key)
+    if res is None:
+        return None
+    return int(res) > 0
+
+
+def kv_pending_add(paise_val, order_id):
+    if redis_enabled():
+        redis_cmd("SADD", f"fp:pending:{paise_val}", order_id)
+        redis_cmd("EXPIRE", f"fp:pending:{paise_val}", 86400)
+
+
+def kv_pending_remove(paise_val, order_id):
+    if redis_enabled():
+        redis_cmd("SREM", f"fp:pending:{paise_val}", order_id)
+
+
+def kv_pending_list(paise_val):
+    res = redis_cmd("SMEMBERS", f"fp:pending:{paise_val}")
+    return res if isinstance(res, list) else None
+
+
+# ============================================================================
+# 3. LOCAL STATE, HMAC ORDER SIGNING & UPI LINK BUILDER
+# ============================================================================
+def _load_state():
+    empty = {"orders": {}, "claimed_utrs": {}, "claimed_msgs": {}}
     if not os.path.isfile(CONFIG["storage_file"]):
-        return {}
+        return empty
     try:
         with open(CONFIG["storage_file"], "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return empty
+        # Backward compatibility with legacy flat {order_id: order} format
+        if "orders" not in data:
+            orders = {k: v for k, v in data.items() if isinstance(v, dict) and str(k).startswith("ord_")}
+            claimed_utrs = {}
+            for o in orders.values():
+                if o.get("status") == "paid" and o.get("utr"):
+                    claimed_utrs[str(o["utr"]).upper()] = o.get("id")
+            return {"orders": orders, "claimed_utrs": claimed_utrs, "claimed_msgs": {}}
+        return {
+            "orders": data.get("orders") if isinstance(data.get("orders"), dict) else {},
+            "claimed_utrs": data.get("claimed_utrs") if isinstance(data.get("claimed_utrs"), dict) else {},
+            "claimed_msgs": data.get("claimed_msgs") if isinstance(data.get("claimed_msgs"), dict) else {},
+        }
     except Exception:
-        return {}
+        return empty
 
 
-def save_orders(orders):
+def _save_state(state):
+    now_ts = int(time.time())
+    orders = state.get("orders", {})
+    # Prune stale orders older than 7 days to keep JSON compact
+    pruned_orders = {
+        oid: o for oid, o in orders.items()
+        if isinstance(o, dict) and (now_ts - int(o.get("created_ts") or now_ts)) <= ORDER_TTL_SECONDS
+    }
+    state["orders"] = pruned_orders
     try:
         with open(CONFIG["storage_file"], "w", encoding="utf-8") as f:
-            json.dump(orders, f, indent=2, ensure_ascii=False)
+            json.dump(state, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
 
 
+def _signing_key():
+    material = f"{CONFIG['api_key']}:{CONFIG['webhook_secret']}:{CONFIG['fampay_upi']}"
+    return hashlib.sha256(material.encode("utf-8")).digest()
+
+
+def sign_reference(created_ts, paise_val, nonce=None):
+    """Build a 12-digit numeric reference: 4-digit nonce + 8-digit HMAC tag."""
+    if nonce is None:
+        nonce = f"{random.SystemRandom().randint(0, 9999):04d}"
+    msg = f"{int(created_ts)}:{int(paise_val)}:{nonce}".encode("utf-8")
+    digest = hmac.new(_signing_key(), msg, hashlib.sha256).hexdigest()
+    tag = int(digest[:12], 16) % 100_000_000
+    return f"{nonce}{tag:08d}"
+
+
+def verify_signed_reference(created_ts, paise_val, reference):
+    ref = str(reference or "")
+    if not re.fullmatch(r"\d{12}", ref):
+        return False
+    expected = sign_reference(created_ts, paise_val, nonce=ref[:4])
+    return hmac.compare_digest(ref, expected)
+
+
 def reconstruct_serverless_order(order_id):
-    m = re.match(r"^ord_(\d{10})_(\d+)_(\d+)$", str(order_id or "").strip())
+    """Reconstruct order only if its 12-digit reference carries a valid HMAC signature."""
+    m = re.match(r"^ord_(\d{10})_(\d+)_(\d{12})$", str(order_id or "").strip())
     if not m:
         return None
     created_ts = int(m.group(1))
     paise = int(m.group(2))
     reference = m.group(3)
+    if paise < 100 or not verify_signed_reference(created_ts, paise, reference):
+        return None
     amount = round(paise / 100.0, 2)
     exp_ts = created_ts + (CONFIG["expiry_minutes"] * 60)
     return {
@@ -114,6 +292,28 @@ def reconstruct_serverless_order(order_id):
     }
 
 
+def load_order_with_state(order_id, state):
+    order = kv_get_json(f"fp:order:{order_id}") if redis_enabled() else None
+    if not order:
+        order = state["orders"].get(order_id)
+    if not order:
+        order = reconstruct_serverless_order(order_id)
+    return order
+
+
+def persist_order(order, state):
+    state["orders"][order["id"]] = order
+    _save_state(state)
+    if redis_enabled():
+        kv_set_json(f"fp:order:{order['id']}", order, ttl_seconds=ORDER_TTL_SECONDS)
+        paise_val = amount_in_paise(order.get("payable_amount") or order.get("amount"))
+        if paise_val is not None:
+            if order.get("status") == "pending":
+                kv_pending_add(paise_val, order["id"])
+            else:
+                kv_pending_remove(paise_val, order["id"])
+
+
 def build_upi_link(upi_id, amount, merchant_name, order_id, reference):
     note = order_id or reference or "Payment"
     tr = reference or order_id or ""
@@ -128,18 +328,36 @@ def build_upi_link(upi_id, amount, merchant_name, order_id, reference):
 
 
 # ============================================================================
-# 3. FAMPAY EMAIL PARSING & MATCHING ENGINE (Exact 1:1 PayZapy Port)
+# 4. FAMPAY EMAIL PARSING & ANTI-REPLAY MATCHING ENGINE
 # ============================================================================
-def looks_like_fampay(sender, subject, body_preview):
-    haystack = f"{sender} {subject} {body_preview[:800]}".lower()
-    return any(hint in haystack for hint in FAMPAY_SENDER_HINTS)
+def looks_like_fampay_credit(sender, subject, body_preview):
+    """Accept only incoming FamPay/bank credit alerts; reject outgoing debits, failures, and spam."""
+    sender_l = (sender or "").lower()
+    if CONFIG["allowed_senders"]:
+        if not any(allowed in sender_l for allowed in CONFIG["allowed_senders"]):
+            return False
+
+    subj_l = (subject or "").lower()
+    body_l = (body_preview or "")[:1200].lower()
+    combined = f"{subj_l} {body_l}"
+
+    for pat in DEBIT_OR_REJECT_PATTERNS:
+        if re.search(pat, combined, re.IGNORECASE):
+            return False
+
+    has_credit = any(ind in combined for ind in CREDIT_INDICATORS)
+    has_provider = any(hint in f"{sender_l} {subj_l}" for hint in FAMPAY_SENDER_OR_SUBJECT_HINTS)
+    if not has_provider:
+        has_provider = ("fampay" in body_l or "famapp" in body_l) and "upi" in body_l
+
+    return has_credit and has_provider
 
 
 def extract_fampay_txn_id(text):
     if not text:
         return None
     m = re.search(r"\b(FMP[A-Z0-9]{8,24})\b", text, re.IGNORECASE)
-    return m.group(1) if m else None
+    return m.group(1).upper() if m else None
 
 
 def extract_utr(text):
@@ -162,7 +380,7 @@ def extract_utr(text):
 def extract_purpose(text):
     if not text:
         return None
-    direct = re.search(r"\b((?:test_)?ord_?[a-zA-Z0-9]{6,32})\b", text, re.IGNORECASE)
+    direct = re.search(r"\b((?:test_)?ord_[0-9a-zA-Z_]{6,48})\b", text, re.IGNORECASE)
     if direct:
         return direct.group(1)
     m = re.search(r"(?:Purpose|Note|Remark|Remarks|Description|Message)[:\s]+([A-Za-z0-9_\-]{6,40})", text, re.IGNORECASE)
@@ -173,10 +391,9 @@ def extract_amount(text):
     if not text:
         return None
     patterns = [
+        r"(?:received|credited(?:\s+(?:with|by|for))?|paid\s+to\s+you)\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:received|credited|paid\s+to\s+you)",
         r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)",
-        r"received\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
-        r"credited\s*(?:with|by|for)?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
-        r"paid\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
         r"amount\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
     ]
     for pat in patterns:
@@ -184,7 +401,7 @@ def extract_amount(text):
         if m and m.group(1):
             try:
                 val = float(m.group(1).replace(",", ""))
-                if val > 0:
+                if math.isfinite(val) and val > 0:
                     return val
             except ValueError:
                 pass
@@ -234,9 +451,69 @@ def normalize_ref(val):
 
 def amount_in_paise(val):
     try:
-        return int(round(float(val) * 100))
+        fval = float(val)
+        if not math.isfinite(fval):
+            return None
+        return int(round(fval * 100))
     except Exception:
         return None
+
+
+def _parse_imap_internaldate(header_bytes, msg):
+    """Extract authoritative server-side UTC timestamp from IMAP INTERNALDATE (fallback: Date header)."""
+    if header_bytes:
+        m = re.search(rb'INTERNALDATE\s+"([^"]+)"', header_bytes, re.IGNORECASE)
+        if m:
+            raw_dt = m.group(1).decode("ascii", errors="ignore").strip()
+            try:
+                dt = datetime.strptime(raw_dt, "%d-%b-%Y %H:%M:%S %z")
+                return int(dt.timestamp())
+            except Exception:
+                pass
+        try:
+            t = imaplib.Internaldate2tuple(header_bytes)
+            if t:
+                return int(time.mktime(t))
+        except Exception:
+            pass
+
+    date_hdr = msg.get("Date", "")
+    if date_hdr:
+        try:
+            dt = parsedate_to_datetime(date_hdr)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except Exception:
+            pass
+    return 0
+
+
+def _has_claim_label(header_bytes):
+    if not header_bytes:
+        return False
+    label = CONFIG["gmail_claim_label"].lower().encode("ascii", errors="ignore")
+    m = re.search(rb"X-GM-LABELS\s+\(([^)]*)\)", header_bytes, re.IGNORECASE)
+    if not m:
+        return False
+    return label in m.group(1).lower()
+
+
+def _extract_gm_msgid(header_bytes):
+    if not header_bytes:
+        return None
+    m = re.search(rb"X-GM-MSGID\s+(\d+)", header_bytes, re.IGNORECASE)
+    return m.group(1).decode("ascii") if m else None
+
+
+def _build_msg_claim_key(gm_msgid, msg, rec_ts, sender, subj, raw_text):
+    if gm_msgid:
+        return f"gm_{gm_msgid}"
+    mid_hdr = (msg.get("Message-ID") or "").strip()
+    if mid_hdr:
+        return "mid_" + hashlib.sha256(mid_hdr.encode("utf-8")).hexdigest()[:32]
+    fp = f"{rec_ts}|{sender}|{subj}|{raw_text[:300]}"
+    return "fp_" + hashlib.sha256(fp.encode("utf-8")).hexdigest()[:32]
 
 
 def is_eligible_mail(mail, order):
@@ -248,10 +525,11 @@ def is_eligible_mail(mail, order):
     rec_ts = int(mail.get("received_ts") or 0)
     cre_ts = int(order.get("created_ts") or 0)
     exp_ts = int(order.get("expires_ts") or (cre_ts + 900))
-    if not rec_ts or not cre_ts:
+    if rec_ts <= 0 or cre_ts <= 0:
         return False
 
-    return (cre_ts - 300) <= rec_ts <= (exp_ts + 300)
+    skew = CONFIG["clock_skew_seconds"]
+    return (cre_ts - skew) <= rec_ts <= (exp_ts + 60)
 
 
 def matches_explicit_reference(mail, order):
@@ -270,53 +548,92 @@ def matches_explicit_reference(mail, order):
     return False
 
 
+def _mark_gmail_claimed(imap, uid):
+    if not imap or not uid:
+        return False
+    label = CONFIG["gmail_claim_label"]
+    try:
+        typ, _ = imap.uid("store", uid, "+X-GM-LABELS", f"({label})")
+        if typ == "OK":
+            return True
+        imap.create(label)
+        typ, _ = imap.uid("store", uid, "+X-GM-LABELS", f"({label})")
+        return typ == "OK"
+    except Exception:
+        return False
+
+
 def fetch_fampay_emails():
-    user = CONFIG["gmail_email"].strip().lower()
-    pw = re.sub(r"\s+", "", CONFIG["gmail_app_password"])
-    debug = {"connected": False, "totalScanned": 0, "famMatched": 0, "error": None}
+    user = CONFIG["gmail_email"]
+    pw = CONFIG["gmail_app_password"]
+    debug = {"connected": False, "totalScanned": 0, "famMatched": 0, "skippedClaimed": 0, "error": None}
     results = []
 
     if not user or not pw:
-        debug["error"] = "Missing Gmail address or 16-char App Password"
+        debug["error"] = "Missing GMAIL_EMAIL or GMAIL_APP_PASSWORD environment variable"
         return {"emails": results, "debug": debug}
 
+    imap = None
     try:
-        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=6)
+        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=7)
         imap.login(user, pw)
         debug["connected"] = True
-        imap.select("INBOX", readonly=True)
+        imap.select("INBOX", readonly=False)
 
-        typ, data = imap.search(None, "ALL")
-        msg_ids = data[0].split() if (typ == "OK" and data and data[0]) else []
-        newest_ids = list(reversed(msg_ids[-15:]))
-        debug["totalScanned"] = len(newest_ids)
+        since_dt = datetime.now(timezone.utc) - timedelta(days=2)
+        since_str = f"{since_dt.day:02d}-{_IMAP_MONTHS[since_dt.month]}-{since_dt.year}"
+        typ, data = imap.uid("search", None, "SINCE", since_str)
+        if typ != "OK" or not data or not data[0]:
+            typ, data = imap.uid("search", None, "ALL")
 
-        for mid in newest_ids:
-            typ, msg_data = imap.fetch(mid, "(BODY.PEEK[])")
-            if typ != "OK" or not msg_data or not msg_data[0]:
+        uids = data[0].split() if (typ == "OK" and data and data[0]) else []
+        newest_uids = list(reversed(uids[-40:]))
+        debug["totalScanned"] = len(newest_uids)
+
+        for uid in newest_uids:
+            typ, msg_data = imap.uid("fetch", uid, "(INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[])")
+            if typ != "OK" or not msg_data:
+                typ, msg_data = imap.uid("fetch", uid, "(INTERNALDATE BODY.PEEK[])")
+            if typ != "OK" or not msg_data:
                 continue
-            raw_bytes = msg_data[0][1]
+
+            header_bytes = b""
+            raw_bytes = None
+            for item in msg_data:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    header_bytes = item[0] or b""
+                    raw_bytes = item[1]
+                    break
+            if not raw_bytes:
+                continue
+
+            if _has_claim_label(header_bytes):
+                debug["skippedClaimed"] += 1
+                continue
+
             msg = email.message_from_bytes(raw_bytes)
             subj = decode_mime_header_str(msg.get("Subject", ""))
             sender = decode_mime_header_str(msg.get("From", ""))
-            date_hdr = msg.get("Date", "")
-            try:
-                dt = parsedate_to_datetime(date_hdr)
-                rec_ts = int(dt.timestamp())
-            except Exception:
-                rec_ts = int(time.time())
+            rec_ts = _parse_imap_internaldate(header_bytes, msg)
+            if rec_ts <= 0:
+                continue
 
             body_text = extract_message_body(msg)
-            if looks_like_fampay(sender, subj, body_text):
+            if looks_like_fampay_credit(sender, subj, body_text):
                 debug["famMatched"] += 1
                 full_text = f"{subj}\n{body_text}"
                 amt = extract_amount(full_text)
                 utr = extract_utr(full_text)
                 fmp = extract_fampay_txn_id(full_text)
                 oid = extract_purpose(full_text)
-                if amt is not None or utr is not None or fmp is not None or oid is not None:
+                gm_msgid = _extract_gm_msgid(header_bytes)
+                msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
+
+                if amt is not None:
                     results.append({
-                        "utr": utr or fmp,
+                        "uid": uid,
+                        "msgKey": msg_key,
+                        "utr": (utr or fmp or "").upper() or None,
                         "fampayTxnId": fmp,
                         "orderId": oid,
                         "amount": amt,
@@ -326,69 +643,185 @@ def fetch_fampay_emails():
                         "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "raw": body_text[:600],
                     })
-            if len(results) >= 5:
+            if len(results) >= 25:
                 break
-
-        imap.logout()
     except Exception as exc:
         debug["error"] = str(exc)
+    finally:
+        if imap is not None:
+            try:
+                imap.close()
+            except Exception:
+                pass
+            try:
+                imap.logout()
+            except Exception:
+                pass
 
     return {"emails": results, "debug": debug}
 
 
-def verify_order_against_mailbox(order, all_orders):
+def _claim_email_atomically(mail, order_id, state):
+    """Ensure an email/UTR can NEVER be used by more than one order."""
+    msg_key = mail.get("msgKey")
+    utr = (mail.get("utr") or mail.get("fampayTxnId") or "").strip().upper()
+
+    if msg_key and msg_key in state["claimed_msgs"]:
+        return False
+    if utr and utr in state["claimed_utrs"]:
+        return False
+
+    if redis_enabled():
+        if msg_key:
+            locked_msg = kv_set_nx(f"fp:claim:msg:{msg_key}", order_id, CLAIM_TTL_SECONDS)
+            if locked_msg is False:
+                return False
+        if utr:
+            locked_utr = kv_set_nx(f"fp:claim:utr:{utr}", order_id, CLAIM_TTL_SECONDS)
+            if locked_utr is False:
+                if msg_key:
+                    redis_cmd("DEL", f"fp:claim:msg:{msg_key}")
+                return False
+
+    # Also apply Gmail label in a short IMAP session so every Vercel instance sees it
+    uid = mail.get("uid")
+    if uid and CONFIG["gmail_email"] and CONFIG["gmail_app_password"]:
+        imap = None
+        try:
+            imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=5)
+            imap.login(CONFIG["gmail_email"], CONFIG["gmail_app_password"])
+            imap.select("INBOX", readonly=False)
+            _mark_gmail_claimed(imap, uid)
+        except Exception:
+            pass
+        finally:
+            if imap is not None:
+                try:
+                    imap.close()
+                except Exception:
+                    pass
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
+
+    if msg_key:
+        state["claimed_msgs"][msg_key] = order_id
+    if utr:
+        state["claimed_utrs"][utr] = order_id
+    return True
+
+
+def _is_already_claimed(mail, state):
+    msg_key = mail.get("msgKey")
+    utr = (mail.get("utr") or mail.get("fampayTxnId") or "").strip().upper()
+    if msg_key and msg_key in state["claimed_msgs"]:
+        return True
+    if utr and utr in state["claimed_utrs"]:
+        return True
+    if redis_enabled():
+        if msg_key and kv_exists(f"fp:claim:msg:{msg_key}") is True:
+            return True
+        if utr and kv_exists(f"fp:claim:utr:{utr}") is True:
+            return True
+    return False
+
+
+def _count_pending_same(order, state):
+    target_paise = amount_in_paise(order.get("payable_amount") or order.get("amount"))
+    now_ts = int(time.time())
+    pending_ids = set()
+
+    for o in state["orders"].values():
+        if (
+            o.get("status") == "pending"
+            and int(o.get("expires_ts") or 0) >= now_ts
+            and amount_in_paise(o.get("payable_amount") or o.get("amount")) == target_paise
+        ):
+            pending_ids.add(o.get("id"))
+
+    if redis_enabled() and target_paise is not None:
+        r_ids = kv_pending_list(target_paise)
+        if r_ids is not None:
+            for oid in r_ids:
+                ro = kv_get_json(f"fp:order:{oid}")
+                if ro and ro.get("status") == "pending" and int(ro.get("expires_ts") or 0) >= now_ts:
+                    pending_ids.add(oid)
+                elif ro and (ro.get("status") != "pending" or int(ro.get("expires_ts") or 0) < now_ts):
+                    kv_pending_remove(target_paise, oid)
+
+    if order.get("status") == "pending" and int(order.get("expires_ts") or 0) >= now_ts:
+        pending_ids.add(order.get("id"))
+
+    return pending_ids
+
+
+def _send_webhook(order):
+    url = CONFIG["webhook_url"]
+    if not url or not (url.startswith("https://") or url.startswith("http://")):
+        return
+    try:
+        payload = json.dumps({
+            "event": "payment.Success",
+            "status": "paid",
+            "order_id": order["id"],
+            "amount": order["amount"],
+            "utr": order["utr"],
+            "paid_at": order["paid_at"],
+        }).encode("utf-8")
+        secret = CONFIG["webhook_secret"] or CONFIG["api_key"]
+        sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+        req = Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "X-PayZapy-Signature": sig},
+            method="POST",
+        )
+        urlopen(req, timeout=4)
+    except Exception:
+        pass
+
+
+def verify_order_against_mailbox(order, state):
     scan = fetch_fampay_emails()
     emails = scan["emails"]
     debug = scan["debug"]
 
-    target_paise = amount_in_paise(order.get("payable_amount") or order.get("amount"))
-    pending_same = [
-        o for o in all_orders.values()
-        if o.get("status") == "pending" and amount_in_paise(o.get("payable_amount") or o.get("amount")) == target_paise
-    ]
+    pending_ids = _count_pending_same(order, state)
+    single_pending = (len(pending_ids) == 1 and order.get("id") in pending_ids)
 
-    for mail in emails:
-        matched = matches_explicit_reference(mail, order)
-        if not matched and len(pending_same) == 1 and pending_same[0].get("id") == order.get("id"):
-            matched = is_eligible_mail(mail, order)
+    # Check newest matching emails (preferring explicit order_id/reference match first)
+    for explicit_only in (True, False):
+        if not explicit_only and not single_pending:
+            continue
+        for mail in emails:
+            if _is_already_claimed(mail, state):
+                continue
 
-        if matched:
+            matched = matches_explicit_reference(mail, order) if explicit_only else is_eligible_mail(mail, order)
+            if not matched:
+                continue
+
+            if not _claim_email_atomically(mail, order["id"], state):
+                continue
+
             order["status"] = "paid"
             order["utr"] = mail.get("utr") or mail.get("fampayTxnId") or order.get("reference")
             order["paid_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            all_orders[order["id"]] = order
-            save_orders(all_orders)
-
-            if CONFIG["webhook_url"]:
-                try:
-                    payload = json.dumps({
-                        "event": "payment.Success",
-                        "status": "paid",
-                        "order_id": order["id"],
-                        "amount": order["amount"],
-                        "utr": order["utr"],
-                        "paid_at": order["paid_at"],
-                    }).encode("utf-8")
-                    sig = hmac.new(CONFIG["webhook_secret"].encode("utf-8"), payload, hashlib.sha256).hexdigest()
-                    req = Request(
-                        CONFIG["webhook_url"],
-                        data=payload,
-                        headers={"Content-Type": "application/json", "X-PayZapy-Signature": sig},
-                        method="POST",
-                    )
-                    urlopen(req, timeout=4)
-                except Exception:
-                    pass
-
+            persist_order(order, state)
+            _send_webhook(order)
             return {"paid": True, "debug": debug}
 
     return {"paid": False, "debug": debug}
 
 
 # ============================================================================
-# 4. HTTP SERVER & VERCEL SERVERLESS HANDLER (`handler` class)
+# 5. HTTP SERVER & VERCEL SERVERLESS HANDLER (`handler` class)
 # ============================================================================
 class handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
     def _send_json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -396,6 +829,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Authorization")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -415,22 +849,30 @@ class handler(BaseHTTPRequestHandler):
 
     def _handle_request(self, method):
         parsed = urlparse(self.path)
-        query = {k.strip().lower(): v[0].strip() for k, v in parse_qs(parsed.query).items()}
+        query = {k.strip().lower(): v[0].strip() for k, v in parse_qs(parsed.query).items() if v}
         if "=" in parsed.path:
             tail = parsed.path.split("/")[-1]
             for k, v in parse_qs(tail).items():
                 ck = k.strip().lower()
-                if ck and ck not in query:
+                if ck and ck not in query and v:
                     query[ck] = v[0].strip()
-        raw_len = int(self.headers.get("Content-Length", "0") or "0")
+
+        try:
+            raw_len = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            raw_len = 0
+        raw_len = max(0, min(raw_len, MAX_BODY_BYTES))
+
         body = {}
         if raw_len > 0:
             try:
-                body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                parsed_body = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                if isinstance(parsed_body, dict):
+                    body = parsed_body
             except Exception:
                 body = {}
 
-        action = (query.get("action") or body.get("action") or "").lower()
+        action = str(query.get("action") or body.get("action") or "").strip().lower()
         if not action:
             if "/check" in parsed.path:
                 action = "check"
@@ -448,32 +890,31 @@ class handler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "provider": "fampay",
                 "mode": "standalone_python",
+                "persistence": "upstash_redis+gmail_label" if redis_enabled() else "gmail_label+local",
                 "fampay_upi": CONFIG["fampay_upi"],
                 "gmail": CONFIG["gmail_email"],
                 "api_by": CONFIG["api_brand"],
                 "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             })
 
-        orders = load_orders()
+        state = _load_state()
 
         if action in ("check", "verify"):
-            order_id = (query.get("order_id") or body.get("order_id") or query.get("id") or "").strip()
+            order_id = str(query.get("order_id") or body.get("order_id") or query.get("id") or "").strip()
             if not order_id:
                 return self._send_json({"status": "error", "message": "order_id parameter is required"}, 400)
 
-            order = orders.get(order_id) or reconstruct_serverless_order(order_id)
+            order = load_order_with_state(order_id, state)
             if not order:
                 return self._send_json({"status": "error", "message": "Order not found"}, 404)
 
-            orders[order_id] = order
             if order.get("status") == "pending" and int(time.time()) > int(order.get("expires_ts", 0)):
                 order["status"] = "expired"
-                orders[order_id] = order
-                save_orders(orders)
+                persist_order(order, state)
 
             verify_debug = None
             if order.get("status") == "pending":
-                res = verify_order_against_mailbox(order, orders)
+                res = verify_order_against_mailbox(order, state)
                 verify_debug = res.get("debug")
 
             return self._send_json({
@@ -489,8 +930,13 @@ class handler(BaseHTTPRequestHandler):
                 "api_by": CONFIG["api_brand"],
             })
 
-        # Create Order
-        req_key = (
+        # Create Order (fail closed if FAMPAY_API_KEY or FAMPAY_UPI_ID is not configured)
+        if not CONFIG["api_key"]:
+            return self._send_json({"status": "error", "code": "SERVER_MISCONFIGURED", "message": "FAMPAY_API_KEY is not configured on server."}, 500)
+        if not CONFIG["fampay_upi"]:
+            return self._send_json({"status": "error", "code": "SERVER_MISCONFIGURED", "message": "FAMPAY_UPI_ID is not configured on server."}, 500)
+
+        req_key = str(
             self.headers.get("X-API-Key")
             or query.get("api_key")
             or query.get("apikey")
@@ -504,21 +950,22 @@ class handler(BaseHTTPRequestHandler):
         if not req_key and auth_hdr.lower().startswith("bearer "):
             req_key = auth_hdr[7:].strip()
 
-        if CONFIG["api_key"] and req_key != CONFIG["api_key"]:
+        if not req_key or not hmac.compare_digest(req_key, CONFIG["api_key"]):
             return self._send_json({"status": "error", "code": "INVALID_API_KEY", "message": "Valid X-API-Key or api_key/apikey parameter is required."}, 401)
 
         try:
-            amount = round(float(body.get("amount") or query.get("amount") or 0), 2)
+            raw_amt = body.get("amount") if body.get("amount") is not None else query.get("amount")
+            amount = round(float(raw_amt or 0), 2)
         except Exception:
             amount = 0.0
 
-        if amount < 1.0:
-            return self._send_json({"status": "error", "message": "Invalid amount. Minimum amount is ₹1.00"}, 400)
+        if not math.isfinite(amount) or amount < 1.0 or amount > 1000000.0:
+            return self._send_json({"status": "error", "message": "Invalid amount. Allowed range is ₹1.00 to ₹10,00,000.00"}, 400)
 
         now_ts = int(time.time())
         exp_ts = now_ts + (CONFIG["expiry_minutes"] * 60)
         paise_val = int(round(amount * 100))
-        reference = str(random.randint(100000000000, 999999999999))
+        reference = sign_reference(now_ts, paise_val)
         order_id = f"ord_{now_ts}_{paise_val}_{reference}"
         upi_link = build_upi_link(CONFIG["fampay_upi"], amount, CONFIG["merchant_name"], order_id, reference)
         qr_url = f"https://quickchart.io/qr?text={quote(upi_link)}&size=300"
@@ -552,8 +999,7 @@ class handler(BaseHTTPRequestHandler):
             "paid_at": None,
         }
 
-        orders[order_id] = new_order
-        save_orders(orders)
+        persist_order(new_order, state)
 
         return self._send_json({
             "status": "success",
@@ -574,5 +1020,5 @@ FamPayAPIHandler = handler
 
 if __name__ == "__main__":
     server = HTTPServer(("0.0.0.0", CONFIG["port"]), handler)
-    print(f"[FamPay Standalone Python API] Listening on http://0.0.0.0:{CONFIG['port']} (UPI: {CONFIG['fampay_upi']})")
+    print(f"[FamPay Hardened API] Listening on http://0.0.0.0:{CONFIG['port']}")
     server.serve_forever()
