@@ -105,10 +105,6 @@ DEBIT_OR_REJECT_PATTERNS = (
     r"\bunsuccessful\b",
     r"\breversed\b",
     r"\brefund\s+initiated\b",
-    r"\botp\b",
-    r"\bverification\s+code\b",
-    r"\bcashback\b",
-    r"\bwin\s+up\s*to\b",
 )
 
 MAX_BODY_BYTES = 65536
@@ -339,7 +335,8 @@ def looks_like_fampay_credit(sender, subject, body_preview):
 
     subj_l = (subject or "").lower()
     body_l = (body_preview or "")[:1200].lower()
-    combined = f"{subj_l} {body_l}"
+    body_main = body_l.split("disclaimer:")[0]
+    combined = f"{subj_l} {body_main}"
 
     for pat in DEBIT_OR_REJECT_PATTERNS:
         if re.search(pat, combined, re.IGNORECASE):
