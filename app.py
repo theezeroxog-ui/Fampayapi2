@@ -649,51 +649,52 @@ def fetch_fampay_emails(keep_open=False):
                 if uid_s or seq_s:
                     candidates.append((uid_s, seq_s, meta_b, sender, subj, auth_res, rec_ts))
 
-        for uid_s, seq_s, meta_b, sender, subj, auth_res, rec_ts in reversed(candidates):
-            if uid_s:
-                typ, bdata = imap.uid("fetch", uid_s, "(BODY.PEEK[])")
-            else:
-                typ, bdata = imap.fetch(seq_s, "(BODY.PEEK[])")
-            raw_bytes = None
-            if typ == "OK" and bdata:
+        min_ts = int(time.time()) - ((CONFIG["expiry_minutes"] + 10) * 60)
+        recent = [c for c in reversed(candidates) if (c[6] <= 0 or c[6] >= min_ts) and c[0]][:8]
+        if recent:
+            uid_csv = ",".join(c[0] for c in recent)
+            typ_b, bdata = imap.uid("fetch", uid_csv, "(UID BODY.PEEK[])")
+            body_by_uid = {}
+            if typ_b == "OK" and bdata:
                 for it in bdata:
                     if isinstance(it, tuple) and len(it) >= 2 and it[1]:
-                        raw_bytes = it[1]
-                        break
-            if not raw_bytes:
-                continue
-            msg = email.message_from_bytes(raw_bytes)
-            if rec_ts <= 0:
-                rec_ts = _parse_imap_internaldate(meta_b, msg)
-            if rec_ts <= 0:
-                continue
-            body_text = extract_message_body(msg)
-            if not looks_like_fampay_credit(sender, subj, body_text, auth_res):
-                continue
-            debug["famMatched"] += 1
-            amt = extract_amount(subj) or extract_amount(body_text)
-            full_text = f"{subj}\n{body_text}"
-            utr = extract_utr(full_text)
-            fmp = extract_fampay_txn_id(full_text)
-            oid = extract_purpose(full_text)
-            gm_msgid = _extract_gm_msgid(meta_b)
-            msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
-            if amt is not None and (utr or fmp):
-                results.append({
-                    "uid": uid_s,
-                    "msgKey": msg_key,
-                    "utr": (utr or fmp or "").upper() or None,
-                    "fampayTxnId": fmp,
-                    "orderId": oid,
-                    "amount": amt,
-                    "subject": subj,
-                    "from": sender.lower(),
-                    "received_ts": rec_ts,
-                    "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "raw": body_text[:600],
-                })
-            if len(results) >= 10:
-                break
+                        um = re.search(rb"UID\s+(\d+)", it[0] or b"", re.IGNORECASE)
+                        if um:
+                            body_by_uid[um.group(1).decode("ascii")] = it[1]
+            for uid_s, seq_s, meta_b, sender, subj, auth_res, rec_ts in recent:
+                raw_bytes = body_by_uid.get(uid_s)
+                if not raw_bytes:
+                    continue
+                msg = email.message_from_bytes(raw_bytes)
+                if rec_ts <= 0:
+                    rec_ts = _parse_imap_internaldate(meta_b, msg)
+                if rec_ts <= 0:
+                    continue
+                body_text = extract_message_body(msg)
+                if not looks_like_fampay_credit(sender, subj, body_text, auth_res):
+                    continue
+                debug["famMatched"] += 1
+                amt = extract_amount(subj) or extract_amount(body_text)
+                full_text = f"{subj}\n{body_text}"
+                utr = extract_utr(full_text)
+                fmp = extract_fampay_txn_id(full_text)
+                oid = extract_purpose(full_text)
+                gm_msgid = _extract_gm_msgid(meta_b)
+                msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
+                if amt is not None and (utr or fmp):
+                    results.append({
+                        "uid": uid_s,
+                        "msgKey": msg_key,
+                        "utr": (utr or fmp or "").upper() or None,
+                        "fampayTxnId": fmp,
+                        "orderId": oid,
+                        "amount": amt,
+                        "subject": subj,
+                        "from": sender.lower(),
+                        "received_ts": rec_ts,
+                        "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "raw": body_text[:600],
+                    })
     except Exception as exc:
         debug["error"] = str(exc)
     if not keep_open and imap is not None:
