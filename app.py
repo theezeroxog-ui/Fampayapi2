@@ -575,73 +575,90 @@ def fetch_fampay_emails():
         imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=7)
         imap.login(user, pw)
         debug["connected"] = True
-        imap.select("INBOX", readonly=False)
+        typ, sel = imap.select("INBOX", readonly=True)
+        total = int(sel[0]) if (typ == "OK" and sel and sel[0]) else 0
+        if total <= 0:
+            return {"emails": results, "debug": debug}
 
-        since_dt = datetime.now(timezone.utc) - timedelta(days=2)
-        since_str = f"{since_dt.day:02d}-{_IMAP_MONTHS[since_dt.month]}-{since_dt.year}"
-        typ, data = imap.uid("search", None, "SINCE", since_str)
-        if typ != "OK" or not data or not data[0]:
-            typ, data = imap.uid("search", None, "ALL")
-
-        uids = data[0].split() if (typ == "OK" and data and data[0]) else []
-        newest_uids = list(reversed(uids[-40:]))
-        debug["totalScanned"] = len(newest_uids)
-
-        for uid in newest_uids:
-            typ, msg_data = imap.uid("fetch", uid, "(INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[])")
-            if typ != "OK" or not msg_data:
-                typ, msg_data = imap.uid("fetch", uid, "(INTERNALDATE BODY.PEEK[])")
-            if typ != "OK" or not msg_data:
-                continue
-
-            header_bytes = b""
-            raw_bytes = None
+        start = max(1, total - 14)
+        debug["totalScanned"] = (total - start) + 1
+        typ, msg_data = imap.fetch(
+            f"{start}:{total}",
+            "(UID INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.4096>)",
+        )
+        if typ != "OK" or not msg_data:
+            typ, msg_data = imap.fetch(
+                f"{start}:{total}",
+                "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.4096>)",
+            )
+        if typ == "OK" and msg_data:
+            grouped = {}
+            cur_id = None
             for item in msg_data:
                 if isinstance(item, tuple) and len(item) >= 2:
-                    header_bytes = item[0] or b""
-                    raw_bytes = item[1]
+                    meta_b = item[0] or b""
+                    meta = meta_b.decode("latin-1", errors="ignore")
+                    seq_m = re.match(r"^\s*(\d+)\s+\(", meta)
+                    if seq_m:
+                        cur_id = int(seq_m.group(1))
+                    if cur_id is None:
+                        continue
+                    slot = grouped.setdefault(cur_id, {"meta": b"", "hdr": b"", "body": b""})
+                    slot["meta"] += b" " + meta_b
+                    if "HEADER" in meta.upper():
+                        slot["hdr"] = item[1]
+                    else:
+                        slot["body"] += item[1]
+
+            for seq_id in sorted(grouped.keys(), reverse=True):
+                slot = grouped[seq_id]
+                header_bytes = slot["meta"]
+                if _has_claim_label(header_bytes):
+                    debug["skippedClaimed"] += 1
+                    continue
+
+                uid_m = re.search(rb"UID\s+(\d+)", header_bytes, re.IGNORECASE)
+                uid = uid_m.group(1) if uid_m else None
+                msg = email.message_from_bytes(slot["hdr"])
+                subj = decode_mime_header_str(msg.get("Subject", ""))
+                sender = decode_mime_header_str(msg.get("From", ""))
+                rec_ts = _parse_imap_internaldate(header_bytes, msg)
+                if rec_ts <= 0:
+                    continue
+
+                raw_body = slot["body"].decode("utf-8", errors="replace")
+                raw_body = re.sub(r"<style[^>]*>[\s\S]*?</style>", " ", raw_body, flags=re.IGNORECASE)
+                raw_body = re.sub(r"<script[^>]*>[\s\S]*?</script>", " ", raw_body, flags=re.IGNORECASE)
+                raw_body = re.sub(r"<[^>]+>", " ", raw_body)
+                raw_body = raw_body.replace("&#8377;", "₹").replace("&₹;", "₹")
+                body_text = re.sub(r"\s+", " ", raw_body).strip()
+
+                if looks_like_fampay_credit(sender, subj, body_text):
+                    debug["famMatched"] += 1
+                    full_text = f"{subj}\n{body_text}"
+                    amt = extract_amount(full_text)
+                    utr = extract_utr(full_text)
+                    fmp = extract_fampay_txn_id(full_text)
+                    oid = extract_purpose(full_text)
+                    gm_msgid = _extract_gm_msgid(header_bytes)
+                    msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
+
+                    if amt is not None:
+                        results.append({
+                            "uid": uid,
+                            "msgKey": msg_key,
+                            "utr": (utr or fmp or "").upper() or None,
+                            "fampayTxnId": fmp,
+                            "orderId": oid,
+                            "amount": amt,
+                            "subject": subj,
+                            "from": sender.lower(),
+                            "received_ts": rec_ts,
+                            "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "raw": body_text[:600],
+                        })
+                if len(results) >= 10:
                     break
-            if not raw_bytes:
-                continue
-
-            if _has_claim_label(header_bytes):
-                debug["skippedClaimed"] += 1
-                continue
-
-            msg = email.message_from_bytes(raw_bytes)
-            subj = decode_mime_header_str(msg.get("Subject", ""))
-            sender = decode_mime_header_str(msg.get("From", ""))
-            rec_ts = _parse_imap_internaldate(header_bytes, msg)
-            if rec_ts <= 0:
-                continue
-
-            body_text = extract_message_body(msg)
-            if looks_like_fampay_credit(sender, subj, body_text):
-                debug["famMatched"] += 1
-                full_text = f"{subj}\n{body_text}"
-                amt = extract_amount(full_text)
-                utr = extract_utr(full_text)
-                fmp = extract_fampay_txn_id(full_text)
-                oid = extract_purpose(full_text)
-                gm_msgid = _extract_gm_msgid(header_bytes)
-                msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
-
-                if amt is not None:
-                    results.append({
-                        "uid": uid,
-                        "msgKey": msg_key,
-                        "utr": (utr or fmp or "").upper() or None,
-                        "fampayTxnId": fmp,
-                        "orderId": oid,
-                        "amount": amt,
-                        "subject": subj,
-                        "from": sender.lower(),
-                        "received_ts": rec_ts,
-                        "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "raw": body_text[:600],
-                    })
-            if len(results) >= 25:
-                break
     except Exception as exc:
         debug["error"] = str(exc)
     finally:
