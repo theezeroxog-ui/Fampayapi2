@@ -326,28 +326,58 @@ def build_upi_link(upi_id, amount, merchant_name, order_id, reference):
 # ============================================================================
 # 4. FAMPAY EMAIL PARSING & ANTI-REPLAY MATCHING ENGINE
 # ============================================================================
-def looks_like_fampay_credit(sender, subject, body_preview):
-    """Accept only incoming FamPay/bank credit alerts; reject outgoing debits, failures, and spam."""
+TRUSTED_AUTH_DOMAINS = (
+    "famapp.in", "fampay.in", "yesbank.in", "yesbank.co.in",
+    "idfcfirstbank.com", "hdfcbank.net", "hdfcbank.com",
+    "icicibank.com", "sbi.co.in", "axisbank.com", "kotak.com",
+)
+
+
+def _is_trusted_credit_header(sender, subject, auth_results):
+    """Verify authentic bank/FamApp header & reject forwarded/self-sent/spoofed emails."""
     sender_l = (sender or "").lower()
+    subj_l = (subject or "").strip().lower()
+    auth_l = (auth_results or "").lower()
+
+    if not sender_l:
+        return False
+    if CONFIG["gmail_email"] and CONFIG["gmail_email"] in sender_l:
+        return False
+    if re.match(r"^(?:re|fwd?|fw)\s*:", subj_l):
+        return False
+    if "dkim=fail" in auth_l or "dmarc=fail" in auth_l:
+        return False
     if CONFIG["allowed_senders"]:
         if not any(allowed in sender_l for allowed in CONFIG["allowed_senders"]):
             return False
 
+    sender_trusted = any(f"@{dom}" in sender_l or f".{dom}" in sender_l for dom in TRUSTED_AUTH_DOMAINS)
+    if not sender_trusted:
+        return False
+    if auth_l:
+        dkim_ok = ("dkim=pass" in auth_l) or ("dmarc=pass" in auth_l)
+        domain_ok = any(dom in auth_l for dom in TRUSTED_AUTH_DOMAINS)
+        if not (dkim_ok and domain_ok):
+            return False
+
+    for pat in DEBIT_OR_REJECT_PATTERNS:
+        if re.search(pat, subj_l, re.IGNORECASE):
+            return False
+    return True
+
+
+def looks_like_fampay_credit(sender, subject, body_preview, auth_results=""):
+    """Accept only incoming FamPay/bank credit alerts; reject outgoing debits, failures, and spam."""
+    if not _is_trusted_credit_header(sender, subject, auth_results):
+        return False
     subj_l = (subject or "").lower()
     body_l = (body_preview or "")[:1200].lower()
     body_main = body_l.split("disclaimer:")[0]
     combined = f"{subj_l} {body_main}"
-
     for pat in DEBIT_OR_REJECT_PATTERNS:
         if re.search(pat, combined, re.IGNORECASE):
             return False
-
-    has_credit = any(ind in combined for ind in CREDIT_INDICATORS)
-    has_provider = any(hint in f"{sender_l} {subj_l}" for hint in FAMPAY_SENDER_OR_SUBJECT_HINTS)
-    if not has_provider:
-        has_provider = ("fampay" in body_l or "famapp" in body_l) and "upi" in body_l
-
-    return has_credit and has_provider
+    return any(ind in combined for ind in CREDIT_INDICATORS)
 
 
 def extract_fampay_txn_id(text):
@@ -388,7 +418,7 @@ def extract_amount(text):
     if not text:
         return None
     patterns = [
-        r"(?:received|credited(?:\s+(?:with|by|for))?|paid\s+to\s+you)\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
+        r"(?:successfully\s+received|you\s+received|received|credited(?:\s+(?:with|by|for))?|paid\s+to\s+you)\s*(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)",
         r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:received|credited|paid\s+to\s+you)",
         r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)",
         r"amount\s*[:\-]?\s*(?:Rs\.?|INR|₹)?\s*([\d,]+(?:\.\d{1,2})?)",
@@ -560,118 +590,120 @@ def _mark_gmail_claimed(imap, uid):
         return False
 
 
-def fetch_fampay_emails():
+def fetch_fampay_emails(keep_open=False):
     user = CONFIG["gmail_email"]
     pw = CONFIG["gmail_app_password"]
     debug = {"connected": False, "totalScanned": 0, "famMatched": 0, "skippedClaimed": 0, "error": None}
     results = []
-
     if not user or not pw:
         debug["error"] = "Missing GMAIL_EMAIL or GMAIL_APP_PASSWORD environment variable"
-        return {"emails": results, "debug": debug}
+        return {"emails": results, "debug": debug, "imap": None}
 
     imap = None
     try:
-        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
+        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=22)
         imap.login(user, pw)
         debug["connected"] = True
-        typ, sel = imap.select("INBOX", readonly=True)
+        typ, sel = imap.select("INBOX", readonly=False)
         total = int(sel[0]) if (typ == "OK" and sel and sel[0]) else 0
         if total <= 0:
-            return {"emails": results, "debug": debug}
+            if not keep_open:
+                try: imap.shutdown()
+                except Exception: pass
+                imap = None
+            return {"emails": results, "debug": debug, "imap": imap}
 
-        start = max(1, total - 7)
+        start = max(1, total - 11)
         debug["totalScanned"] = (total - start) + 1
-        typ, msg_data = imap.fetch(
+        typ, hdr_data = imap.fetch(
             f"{start}:{total}",
-            "(UID INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.1024>)",
+            "(UID INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID AUTHENTICATION-RESULTS)])",
         )
-        if typ != "OK" or not msg_data:
-            typ, msg_data = imap.fetch(
+        if typ != "OK" or not hdr_data:
+            typ, hdr_data = imap.fetch(
                 f"{start}:{total}",
-                "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.4096>)",
+                "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID AUTHENTICATION-RESULTS)])",
             )
-        if typ == "OK" and msg_data:
-            grouped = {}
-            cur_id = None
-            for item in msg_data:
-                if isinstance(item, tuple) and len(item) >= 2:
-                    meta_b = item[0] or b""
-                    meta = meta_b.decode("latin-1", errors="ignore")
-                    seq_m = re.match(r"^\s*(\d+)\s+\(", meta)
-                    if seq_m:
-                        cur_id = int(seq_m.group(1))
-                    if cur_id is None:
-                        continue
-                    slot = grouped.setdefault(cur_id, {"meta": b"", "hdr": b"", "body": b""})
-                    slot["meta"] += b" " + meta_b
-                    if "HEADER" in meta.upper():
-                        slot["hdr"] = item[1]
-                    else:
-                        slot["body"] += item[1]
 
-            for seq_id in sorted(grouped.keys(), reverse=True):
-                slot = grouped[seq_id]
-                header_bytes = slot["meta"]
-                if _has_claim_label(header_bytes):
+        candidates = []
+        if typ == "OK" and hdr_data:
+            for item in hdr_data:
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    continue
+                meta_b = item[0] or b""
+                hdr_b = item[1] or b""
+                if _has_claim_label(meta_b):
                     debug["skippedClaimed"] += 1
                     continue
-
-                uid_m = re.search(rb"UID\s+(\d+)", header_bytes, re.IGNORECASE)
-                uid = uid_m.group(1) if uid_m else None
-                msg = email.message_from_bytes(slot["hdr"])
-                subj = decode_mime_header_str(msg.get("Subject", ""))
-                sender = decode_mime_header_str(msg.get("From", ""))
-                rec_ts = _parse_imap_internaldate(header_bytes, msg)
-                if rec_ts <= 0:
+                hmsg = email.message_from_bytes(hdr_b)
+                subj = decode_mime_header_str(hmsg.get("Subject", ""))
+                sender = decode_mime_header_str(hmsg.get("From", ""))
+                auth_res = decode_mime_header_str(hmsg.get("Authentication-Results", ""))
+                if not _is_trusted_credit_header(sender, subj, auth_res):
                     continue
+                uid_m = re.search(rb"UID\s+(\d+)", meta_b, re.IGNORECASE)
+                seq_m = re.match(r"^\s*(\d+)\s+\(", meta_b.decode("latin-1", errors="ignore"))
+                uid_s = uid_m.group(1).decode("ascii") if uid_m else None
+                seq_s = seq_m.group(1) if seq_m else None
+                rec_ts = _parse_imap_internaldate(meta_b, hmsg)
+                if uid_s or seq_s:
+                    candidates.append((uid_s, seq_s, meta_b, sender, subj, auth_res, rec_ts))
 
-                raw_body = slot["body"].decode("utf-8", errors="replace")
-                raw_body = re.sub(r"<style[^>]*>[\s\S]*?</style>", " ", raw_body, flags=re.IGNORECASE)
-                raw_body = re.sub(r"<script[^>]*>[\s\S]*?</script>", " ", raw_body, flags=re.IGNORECASE)
-                raw_body = re.sub(r"<[^>]+>", " ", raw_body)
-                raw_body = raw_body.replace("&#8377;", "₹").replace("&₹;", "₹")
-                body_text = re.sub(r"\s+", " ", raw_body).strip()
-
-                if looks_like_fampay_credit(sender, subj, body_text):
-                    debug["famMatched"] += 1
-                    full_text = f"{subj}\n{body_text}"
-                    amt = extract_amount(full_text)
-                    utr = extract_utr(full_text)
-                    fmp = extract_fampay_txn_id(full_text)
-                    oid = extract_purpose(full_text)
-                    gm_msgid = _extract_gm_msgid(header_bytes)
-                    msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
-
-                    if amt is not None:
-                        results.append({
-                            "uid": uid,
-                            "msgKey": msg_key,
-                            "utr": (utr or fmp or "").upper() or None,
-                            "fampayTxnId": fmp,
-                            "orderId": oid,
-                            "amount": amt,
-                            "subject": subj,
-                            "from": sender.lower(),
-                            "received_ts": rec_ts,
-                            "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "raw": body_text[:600],
-                        })
-                if len(results) >= 10:
-                    break
+        for uid_s, seq_s, meta_b, sender, subj, auth_res, rec_ts in reversed(candidates):
+            if uid_s:
+                typ, bdata = imap.uid("fetch", uid_s, "(BODY.PEEK[])")
+            else:
+                typ, bdata = imap.fetch(seq_s, "(BODY.PEEK[])")
+            raw_bytes = None
+            if typ == "OK" and bdata:
+                for it in bdata:
+                    if isinstance(it, tuple) and len(it) >= 2 and it[1]:
+                        raw_bytes = it[1]
+                        break
+            if not raw_bytes:
+                continue
+            msg = email.message_from_bytes(raw_bytes)
+            if rec_ts <= 0:
+                rec_ts = _parse_imap_internaldate(meta_b, msg)
+            if rec_ts <= 0:
+                continue
+            body_text = extract_message_body(msg)
+            if not looks_like_fampay_credit(sender, subj, body_text, auth_res):
+                continue
+            debug["famMatched"] += 1
+            amt = extract_amount(subj) or extract_amount(body_text)
+            full_text = f"{subj}\n{body_text}"
+            utr = extract_utr(full_text)
+            fmp = extract_fampay_txn_id(full_text)
+            oid = extract_purpose(full_text)
+            gm_msgid = _extract_gm_msgid(meta_b)
+            msg_key = _build_msg_claim_key(gm_msgid, msg, rec_ts, sender.lower(), subj, body_text)
+            if amt is not None and (utr or fmp):
+                results.append({
+                    "uid": uid_s,
+                    "msgKey": msg_key,
+                    "utr": (utr or fmp or "").upper() or None,
+                    "fampayTxnId": fmp,
+                    "orderId": oid,
+                    "amount": amt,
+                    "subject": subj,
+                    "from": sender.lower(),
+                    "received_ts": rec_ts,
+                    "receivedAt": datetime.fromtimestamp(rec_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "raw": body_text[:600],
+                })
+            if len(results) >= 10:
+                break
     except Exception as exc:
         debug["error"] = str(exc)
-    finally:
-        if imap is not None:
-            try:
-                imap.shutdown()
-            except Exception:
-                pass
-
-    return {"emails": results, "debug": debug}
+    if not keep_open and imap is not None:
+        try: imap.shutdown()
+        except Exception: pass
+        imap = None
+    return {"emails": results, "debug": debug, "imap": imap}
 
 
-def _claim_email_atomically(mail, order_id, state):
+def _claim_email_atomically(mail, order_id, state, imap=None):
     """Ensure an email/UTR can NEVER be used by more than one order."""
     msg_key = mail.get("msgKey")
     utr = (mail.get("utr") or mail.get("fampayTxnId") or "").strip().upper()
@@ -693,23 +725,24 @@ def _claim_email_atomically(mail, order_id, state):
                     redis_cmd("DEL", f"fp:claim:msg:{msg_key}")
                 return False
 
-    # Also apply Gmail label in a short IMAP session so every Vercel instance sees it
     uid = mail.get("uid")
-    if uid and CONFIG["gmail_email"] and CONFIG["gmail_app_password"]:
-        imap = None
-        try:
-            imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
-            imap.login(CONFIG["gmail_email"], CONFIG["gmail_app_password"])
-            imap.select("INBOX", readonly=False)
-            _mark_gmail_claimed(imap, uid.decode() if isinstance(uid, bytes) else str(uid))
-        except Exception:
-            pass
-        finally:
-            if imap is not None:
-                try:
-                    imap.shutdown()
-                except Exception:
-                    pass
+    if uid:
+        uid_str = uid.decode() if isinstance(uid, bytes) else str(uid)
+        if imap is not None:
+            _mark_gmail_claimed(imap, uid_str)
+        elif CONFIG["gmail_email"] and CONFIG["gmail_app_password"]:
+            tmp_imap = None
+            try:
+                tmp_imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
+                tmp_imap.login(CONFIG["gmail_email"], CONFIG["gmail_app_password"])
+                tmp_imap.select("INBOX", readonly=False)
+                _mark_gmail_claimed(tmp_imap, uid_str)
+            except Exception:
+                pass
+            finally:
+                if tmp_imap is not None:
+                    try: tmp_imap.shutdown()
+                    except Exception: pass
 
     if msg_key:
         state["claimed_msgs"][msg_key] = order_id
@@ -789,36 +822,36 @@ def _send_webhook(order):
 
 
 def verify_order_against_mailbox(order, state):
-    scan = fetch_fampay_emails()
+    scan = fetch_fampay_emails(keep_open=True)
     emails = scan["emails"]
     debug = scan["debug"]
+    imap = scan.get("imap")
+    try:
+        pending_ids = _count_pending_same(order, state)
+        single_pending = (len(pending_ids) == 1 and order.get("id") in pending_ids)
 
-    pending_ids = _count_pending_same(order, state)
-    single_pending = (len(pending_ids) == 1 and order.get("id") in pending_ids)
-
-    # Check newest matching emails (preferring explicit order_id/reference match first)
-    for explicit_only in (True, False):
-        if not explicit_only and not single_pending:
-            continue
-        for mail in emails:
-            if _is_already_claimed(mail, state):
+        for explicit_only in (True, False):
+            if not explicit_only and not single_pending:
                 continue
-
-            matched = matches_explicit_reference(mail, order) if explicit_only else is_eligible_mail(mail, order)
-            if not matched:
-                continue
-
-            if not _claim_email_atomically(mail, order["id"], state):
-                continue
-
-            order["status"] = "paid"
-            order["utr"] = mail.get("utr") or mail.get("fampayTxnId") or order.get("reference")
-            order["paid_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            persist_order(order, state)
-            _send_webhook(order)
-            return {"paid": True, "debug": debug}
-
-    return {"paid": False, "debug": debug}
+            for mail in emails:
+                if _is_already_claimed(mail, state):
+                    continue
+                matched = matches_explicit_reference(mail, order) if explicit_only else is_eligible_mail(mail, order)
+                if not matched:
+                    continue
+                if not _claim_email_atomically(mail, order["id"], state, imap=imap):
+                    continue
+                order["status"] = "paid"
+                order["utr"] = mail.get("utr") or mail.get("fampayTxnId") or order.get("reference")
+                order["paid_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                persist_order(order, state)
+                _send_webhook(order)
+                return {"paid": True, "debug": debug}
+        return {"paid": False, "debug": debug}
+    finally:
+        if imap is not None:
+            try: imap.shutdown()
+            except Exception: pass
 
 
 # ============================================================================
@@ -904,6 +937,16 @@ class handler(BaseHTTPRequestHandler):
             })
 
         state = _load_state()
+
+        if action == "cancel":
+            order_id = str(query.get("order_id") or body.get("order_id") or query.get("id") or "").strip()
+            if not order_id:
+                return self._send_json({"status": "error", "message": "order_id parameter is required"}, 400)
+            order = load_order_with_state(order_id, state)
+            if order and order.get("status") == "pending":
+                order["status"] = "cancelled"
+                persist_order(order, state)
+            return self._send_json({"status": "cancelled", "order_id": order_id})
 
         if action in ("check", "verify"):
             order_id = str(query.get("order_id") or body.get("order_id") or query.get("id") or "").strip()
