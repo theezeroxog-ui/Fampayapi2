@@ -572,7 +572,7 @@ def fetch_fampay_emails():
 
     imap = None
     try:
-        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=7)
+        imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
         imap.login(user, pw)
         debug["connected"] = True
         typ, sel = imap.select("INBOX", readonly=True)
@@ -580,11 +580,11 @@ def fetch_fampay_emails():
         if total <= 0:
             return {"emails": results, "debug": debug}
 
-        start = max(1, total - 14)
+        start = max(1, total - 5)
         debug["totalScanned"] = (total - start) + 1
         typ, msg_data = imap.fetch(
             f"{start}:{total}",
-            "(UID INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.4096>)",
+            "(UID INTERNALDATE X-GM-LABELS X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.1024>)",
         )
         if typ != "OK" or not msg_data:
             typ, msg_data = imap.fetch(
