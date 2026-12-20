@@ -580,7 +580,7 @@ def fetch_fampay_emails():
         if total <= 0:
             return {"emails": results, "debug": debug}
 
-        start = max(1, total - 5)
+        start = max(1, total - 7)
         debug["totalScanned"] = (total - start) + 1
         typ, msg_data = imap.fetch(
             f"{start}:{total}",
@@ -664,11 +664,7 @@ def fetch_fampay_emails():
     finally:
         if imap is not None:
             try:
-                imap.close()
-            except Exception:
-                pass
-            try:
-                imap.logout()
+                imap.shutdown()
             except Exception:
                 pass
 
@@ -702,20 +698,16 @@ def _claim_email_atomically(mail, order_id, state):
     if uid and CONFIG["gmail_email"] and CONFIG["gmail_app_password"]:
         imap = None
         try:
-            imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=5)
+            imap = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=20)
             imap.login(CONFIG["gmail_email"], CONFIG["gmail_app_password"])
             imap.select("INBOX", readonly=False)
-            _mark_gmail_claimed(imap, uid)
+            _mark_gmail_claimed(imap, uid.decode() if isinstance(uid, bytes) else str(uid))
         except Exception:
             pass
         finally:
             if imap is not None:
                 try:
-                    imap.close()
-                except Exception:
-                    pass
-                try:
-                    imap.logout()
+                    imap.shutdown()
                 except Exception:
                     pass
 
